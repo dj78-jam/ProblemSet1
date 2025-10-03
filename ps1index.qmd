@@ -1,0 +1,1129 @@
+---
+title: "Problem Set 1: Nonstationary Rainfall Frequency Analysis"
+subtitle: "Comprehensive analysis of nonstationary rainfall extremes using EVT, Bayesian methods, and hierarchical modeling"
+author: "Daniel Jennings"
+date: "2025-09-29"
+type: "Problem Set"
+module: 1
+week: 5
+topics: ["DataFrames", "Plotting", "Precipitation data", "EDA", "AI-assisted coding"]
+# objectives:
+#   - "Master DataFrames.jl for data manipulation and analysis"
+#   - "Create publication-quality plots with CairoMakie.jl"
+#   - "Perform exploratory data analysis on Texas precipitation datasets"
+#   - "Use AI copilot effectively for plotting syntax and code assistance"
+# ps_connection: "Builds data loading, manipulation, and visualization toolkit for PS1 Tasks 1-3"
+
+engine: julia
+code-annotations: hover
+
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-block-bg: "#f8f8f8"
+    code-block-border-left: "#e1e4e5"
+    theme: simplex
+    number-sections: true
+    fig-format: svg
+  typst:
+    fontsize: 11pt
+    margin: 
+      x: 1in
+      y: 1in
+    number-sections: true
+    fig-format: svg
+
+execute: 
+  cache: true
+  freeze: auto
+
+# Code formatting options
+code-overflow: wrap
+code-line-numbers: false
+code-block-font-size: "0.85em"
+---
+
+# Link - https://github.com/dj78-jam/ProblemSet1
+
+# Communication
+ “A senior infrastructure engineer argues that 50 years of local data provides sufficient information for design and that climate models add unnecessary complexity and uncertainty.”
+
+ Bayesian methods are often more preferable to maximum likelihood estimation, or MLE, because they do a better job at quantifying uncertainty. Regional analysis improves on single-station analysis by reducing variance in what we estimate the parameters to be. The uncertainty from a single station's 50-year record is often too high. On the other hand, regional models take information across stations in said region and reduce the uncertainty in parameters. This produces smaller posterior distributions withoout sacrificing local variability. Bayesian regional analysis is more precise, and adds confidence instead of unnecessary complexity.
+
+ Extreme rainfall is nonstationary, meaning that it is susceptible to change over space and time. Extreme rainfall events are affected by factors like rising temperatures and higher CO2 levels. Depending on a single station's current records can cause someone to underestimate the extreme rainfall of the future. This means that the designs that can work for current extremes might be inadequate for future extremes. The model comparisons below show that single station analysis can give conflicting/implausible results, while regional models show more precise and consistent results. Accounting for trends over an entire region adds resilience.
+
+
+# Assignment
+
+## Data Setup and Package Loading
+
+### Loading Required Packages
+
+Instead of using the package manager to activate the environment each time, we can do it programmatically.
+This approach ensures we're using the correct package versions and may help you avoid some common environment issues.
+
+```{julia}
+#| output: false
+using Pkg
+lab_dir = dirname(@__FILE__)  # <1>
+Pkg.activate(lab_dir)
+# Pkg.instantiate() # uncomment this the first time you run the lab to install packages, then comment it back
+```
+
+
+```{julia}
+#| output: false
+
+using ArviZ
+using CairoMakie
+CairoMakie.activate!(type="svg")
+using Chain
+using DataFrames
+using Downloads
+using Distributions
+using Extremes
+# using Makie
+using NCDatasets
+using Optim
+using Random
+using TidierData
+using TidierFiles
+using Turing
+using Unitful
+
+using ColorSchemes
+using GeoMakie
+
+using Makie.Unitful
+using Makie.Dates
+
+ENV["DATAFRAMES_ROWS"] = 5
+
+rng = MersenneTwister(543)
+```
+
+### Loading Houston Precipitation Data
+
+We'll use the same Texas precipitation dataset from Labs 2 and 3, using a [`let...end`](https://docs.julialang.org/en/v1/manual/variables-and-scoping/#Let-Blocks) block to encapsulate the download and reading logic so that variables don't leak into the global scope.
+
+```{julia}
+#| output: false
+
+include("util.jl")
+
+# rainfall_conversion = CairoMakie.UnitfulConversion(u"inch")
+
+# stations, rainfall_data = let  # <1>
+#     precip_fname = joinpath(lab_dir, "dur01d_ams_na14v11.txt")
+#     url = "https://hdsc.nws.noaa.gov/pub/hdsc/data/tx/dur01d_ams_na14v11.txt"
+
+#     if !isfile(precip_fname)
+#         Downloads.download(url, precip_fname)
+#     end
+#     read_noaa_data(precip_fname)
+#     display(stations)
+#     display(rainfall_data)
+# end
+
+fname = "dur01d_ams_na14v11.txt"
+url = "https://hdsc.nws.noaa.gov/pub/hdsc/data/tx/dur01d_ams_na14v11.txt"
+
+if !isfile(fname)  # <1>
+	Downloads.download(url, fname)  # <2>
+end
+
+stations, rainfall_data = read_noaa_data(fname)  # <3>
+display(stations)
+display(rainfall_data)
+```
+
+### Loading CO2 Data
+
+Load global mean CO2 concentrations.
+The data comes from Mauna Loa (1959--2024) and from ice core reconstructions (pre-1959).
+
+```{julia}
+#| output: false
+co2_data = let
+	co2_fname = joinpath(lab_dir, "logCo2.csv")
+	TidierFiles.read_csv(co2_fname) |> DataFrame
+end
+```
+
+# Stationary GEV Analysis
+
+## Finding Stations in Houston with the Most Data
+
+```{julia}
+# Find the 5 stations in Houston with the most data
+top_5_stations = @chain stations begin
+    @filter(state == "TX" && 
+            years_of_data > 50 &&
+            latitude >= 29.5 && latitude <= 30.1 &&
+            longitude >= -95.9 && longitude <= -94.6)
+    @select(noaa_id, stnid, name, years_of_data)
+    @arrange(desc(years_of_data))
+    first(5)
+end
+
+println(top_5_stations)
+```
+
+
+## Selecting Base Station
+
+I will select Sugar Land as the station, as it has among the most data for a Houston Station.
+
+```{julia}
+# 668 is the SugarLand station.
+my_stnid = 668
+
+my_station = @chain stations begin
+	@filter(stnid == !!my_stnid)
+	first
+end
+
+# Extracting rainfall data
+my_precip = @chain rainfall_data begin
+	@filter(stnid == !!my_stnid)
+	@arrange(date)
+end
+
+println("Selected station: $(my_station.noaa_id) - $(my_station.name)")
+println("Years of data: $(my_station.years_of_data)")
+```
+
+### Plotting the Station of Choice
+
+```{julia}
+function plot_time_series(station_row, rainfall_df)
+	fig = Figure(size = (800, 400))
+	ax = Axis(fig[1, 1],
+		ylabel = "Annual Maximum 24-Hour Rainfall [inch]",
+		title = "$(station_row.noaa_id): $(station_row.name)")
+	
+	valid_indices = .!ismissing.(rainfall_df.rainfall)
+	dates = rainfall_df.date[valid_indices]
+	rainfall_values = ustrip.(u"inch", rainfall_df.rainfall[valid_indices])
+
+	lines!(ax, dates, rainfall_values, color = :blue, linewidth = 2)
+	scatter!(ax, dates, rainfall_values, markersize = 10, marker = :circle, strokewidth = 2, color = :transparent)
+
+	fig
+end
+
+plot_time_series(my_station, my_precip)
+# dim2_conversion = rainfall_conversion
+```
+
+The data also seems to be very complete.
+
+## Implementing MLE and Validating
+### MLE with Extremes.jl
+
+First, let's fit a GEV distribution using maximum likelihood estimation (MLE) with [`Extremes.jl`](https://jojal5.github.io/Extremes.jl/stable/):
+
+```{julia}
+# Extract clean data for fitting
+y = collect(skipmissing(ustrip.(u"inch", my_precip.rainfall)))  # <1>
+
+# Fit GEV using maximum likelihood estimation (MLE)
+extremes_fit = gevfit(y)  # <2>
+
+# Extract parameters 
+μ_extremes = location(extremes_fit)[1]  # <3>
+σ_extremes = scale(extremes_fit)[1]     # <4>  
+ξ_extremes = shape(extremes_fit)[1]     # <5>
+
+# Display parameters in a DataFrame
+params_extremes = DataFrame(
+	Parameter = ["Location (μ)", "Scale (σ)", "Shape (ξ)"],
+	Value = [round(μ_extremes, digits = 3), round(σ_extremes, digits = 3), round(ξ_extremes, digits = 3)],
+)
+println("Extremes.jl GEV parameters:")
+params_extremes
+
+# Create distribution object for analysis
+extremes_dist = GeneralizedExtremeValue(μ_extremes, σ_extremes, ξ_extremes)  # <6>
+```
+
+## Sorting out the Priors and Model
+
+The priors were ones I chose for Houston in Lab 4 so they are likely still appropriate since Sugar Land is in the Houston Metropolitan Area.
+
+```{julia}
+#| output: false
+return_level_priors = [
+    ReturnLevelPrior(2, 5, 1.5),
+    ReturnLevelPrior(10, 8, 3),
+    ReturnLevelPrior(50, 12, 5),
+    ReturnLevelPrior(100, 17, 9),
+]
+```
+
+Then the Turing model, where we can pass our return level priors
+
+```{julia}
+#| output: false
+@model function gev_model_quantile_priors(y; return_level_priors=[])
+
+    μ ~ Normal(3.0, 3.0)
+    log_σ ~ Normal(0.0, 1.0)
+    ξ ~ Normal(0.0, 0.3)
+    σ = exp(log_σ)
+    dist = GeneralizedExtremeValue(μ, σ, ξ)
+
+    # Apply return level constraints
+    for prior in return_level_priors
+        rl = quantile(dist, prior.quantile)  # <1>
+        if rl > 0.1
+            Turing.@addlogprob!(loglikelihood(prior.distribution, rl))  # <2>
+        else
+            Turing.@addlogprob!(-Inf)  # <3>
+        end
+    end
+
+    # Data likelihood
+    if length(y) > 0
+        y .~ dist
+    end
+end
+```
+
+Using the MCMC Sampling function from Lab 4
+ 
+```{julia}
+#| warning: false
+#| output: false
+function load_or_sample(fname, model; overwrite=false, n_chains=4, samples_per_chain=2000, sampler=NUTS(), threading=MCMCThreads(), rng=rng)
+    idata = try
+        @assert !overwrite "Reading from cache disabled by overwrite=true"  # <1>
+        idata = ArviZ.from_netcdf(fname)
+        @info "Loaded cached prior samples from $fname"
+        return idata
+    catch
+        chains = sample(
+            model,
+            sampler,
+            threading,
+            Int(ceil(samples_per_chain * n_chains)),  # <2>
+            n_chains, # number of chains
+            verbose=false,
+        )
+        idata = ArviZ.from_mcmcchains(chains)
+        ArviZ.to_netcdf(idata, fname)
+        @info "Sampled and cached prior samples to $fname"
+        return idata
+    end
+end
+```
+
+Then applying that to the data we have:
+
+```{julia}
+#| output: false
+y_obs = collect(skipmissing(ustrip.(u"inch", my_precip.rainfall)))  # <1>
+bayes_model = gev_model_quantile_priors(y_obs; return_level_priors=return_level_priors)
+```
+
+## Comparing posterior distributions to MLE results
+
+MLE Estimation from Lab 4 (max iterations at 1000):
+
+```{julia}
+mle_estimate = maximum_likelihood(bayes_model, NelderMead(); maxiters=1_000)
+mle_estimate.optim_result
+```
+
+MAP Estimation for added comparison
+
+```{julia}
+map_estimate = maximum_a_posteriori(bayes_model, NelderMead(); maxiters=1_000)
+map_estimate.optim_result
+```
+
+Distributions
+
+```{julia}
+#| output: false
+mle_dist = GeneralizedExtremeValue(mle_estimate.values[1], exp(mle_estimate.values[2]), mle_estimate.values[3])
+map_dist = GeneralizedExtremeValue(map_estimate.values[1], exp(map_estimate.values[2]), map_estimate.values[3])
+```
+
+Bayesian Posterior Sampling
+
+```{julia}
+#| output: false
+posterior_idata = let
+    fname = joinpath(lab_dir, "posterior_data.nc")
+    overwrite = false
+    load_or_sample(fname, bayes_model; overwrite=overwrite)
+end
+posterior_GEVs = vec(GeneralizedExtremeValue.(posterior_idata.posterior.μ, exp.(posterior_idata.posterior.log_σ), posterior_idata.posterior.ξ))
+```
+
+Adding Prior GEVs for comparison purposes
+
+```{julia}
+#| output: false
+prior_idata_v2 = let
+    fname = joinpath(lab_dir, "prior_v2.nc")
+    model = gev_model_quantile_priors([]; return_level_priors=return_level_priors)
+    overwrite = false
+    load_or_sample(fname, model; overwrite=overwrite)
+end
+prior_GEVs_v2 = vec(GeneralizedExtremeValue.(prior_idata_v2.posterior.μ, exp.(prior_idata_v2.posterior.log_σ), prior_idata_v2.posterior.ξ))
+```
+
+
+Visually comparing the results
+
+```{julia}
+let
+    fig = Figure(size=(900, 500))
+    rts = logrange(1.1, 250, 500)
+    ax1 = Axis(fig[1, 1], xlabel="Return Period (years)", ylabel="Return Level (inches)",
+        title="Return Level Uncertainty: Prior vs Posterior", xscale=log10, xticks=[1, 2, 5, 10, 25, 50, 100, 250])
+    posterior_bands!(ax1, prior_GEVs_v2, rts; color=(:blue, 0.2), ci=0.90, label="Prior 90% CI")
+    posterior_bands!(ax1, posterior_GEVs, rts; color=(:orange, 0.4), ci=0.90, label="Posterior 90% CI")
+    posterior_mean_curve!(ax1, posterior_GEVs, rts; color=:blue, linewidth=3, label="Posterior Mean")
+
+    mean_return_levels = [quantile(mle_dist, 1 - 1 / T) for T in rts]
+    lines!(ax1, rts, mean_return_levels, color=:red, linewidth=3, label="MLE")
+
+    axislegend(ax1; position=:lt)
+    fig
+end
+```
+
+Checking for Convergence with the statistics
+
+```{julia}
+ArviZ.summarize(posterior_idata)
+```
+
+Trace plots and marginal densities for each parameter
+
+```{julia}
+function plot_trace_diagnostics(idata, title_prefix="")  # <1>
+    fig = Figure(size=(1200, 400))
+
+    # Extract chain x draw arrays for each parameter
+    μ_arr = Array(idata.posterior.μ)  # <2>
+    log_σ_arr = Array(idata.posterior.log_σ)  # <3>
+    ξ_arr = Array(idata.posterior.ξ)  # <4>
+    ndraws, nchains = size(μ_arr)  # <5>
+
+    # Trace plots per chain
+    ax1 = Axis(fig[1, 1], xlabel="Iteration", ylabel="μ",
+        title="$title_prefix Location Parameter Trace")
+    for c in 1:nchains  # <6>
+        lines!(ax1, 1:ndraws, μ_arr[:, c], label="Chain $(c)")  # <7>
+    end
+    axislegend(ax1; position=:lb)
+
+    ax2 = Axis(fig[1, 2], xlabel="Iteration", ylabel="log(σ)",
+        title="$title_prefix Log-Scale Parameter Trace")
+    for c in 1:nchains
+        lines!(ax2, 1:ndraws, log_σ_arr[:, c])
+    end
+
+    ax3 = Axis(fig[1, 3], xlabel="Iteration", ylabel="ξ",
+        title="$title_prefix Shape Parameter Trace")
+    for c in 1:nchains
+        lines!(ax3, 1:ndraws, ξ_arr[:, c])
+    end
+
+    return fig
+end
+fig_trace_primary = plot_trace_diagnostics(posterior_idata, "Primary Station:")
+```
+
+1. Function to create trace plots for MCMC diagnostics
+2. Extract location parameter samples as a 2D array (draws × chains)
+3. Extract log-scale parameter samples
+4. Extract shape parameter samples
+5. Get dimensions: number of draws per chain and number of chains
+6. Loop over each MCMC chain
+7. Plot the trace (parameter value vs. iteration) for each chain
+
+```{julia}
+function plot_marginal_densities(idata, title_prefix="")
+    fig = Figure(size=(1200, 400))
+
+    # Extract chain x draw arrays for each parameter
+    μ_arr = Array(idata.posterior.μ)
+    log_σ_arr = Array(idata.posterior.log_σ)
+    ξ_arr = Array(idata.posterior.ξ)
+
+    # Marginal densities aggregated across chains
+    ax1 = Axis(fig[1, 1], xlabel="μ", ylabel="Density",
+        title="$title_prefix Location Posterior")
+    hist!(ax1, vec(μ_arr), bins=50, normalization=:pdf, color=(:blue, 0.7))
+
+    ax2 = Axis(fig[1, 2], xlabel="log(σ)", ylabel="Density",
+        title="$title_prefix Log-Scale Posterior")
+    hist!(ax2, vec(log_σ_arr), bins=50, normalization=:pdf, color=(:blue, 0.7))
+
+    ax3 = Axis(fig[1, 3], xlabel="ξ", ylabel="Density",
+        title="$title_prefix Shape Posterior")
+    hist!(ax3, vec(ξ_arr), bins=50, normalization=:pdf, color=(:blue, 0.7))
+
+    return fig
+end
+
+fig_densities_primary = plot_marginal_densities(posterior_idata, "Primary Station:")
+```
+
+## Plotting 50-year and 100-year return period estimates
+
+```{julia}
+fig_prior_comparison = let
+    rts = logrange(1.1, 250, 500)
+    xticks = [1, 5, 50, 100, 250]
+    fig = Figure(size=(1200, 600))
+    ax1 = Axis(fig[1, 1], xlabel="Return Period (years)", ylabel="Return Level (inches)", title="Posterior Predictive Distribution", xscale=log10, xticks=xticks)
+    posterior_bands!(ax1, posterior_GEVs, rts; color=(:blue, 0.2), ci=0.90)
+    posterior_mean_curve!(ax1, posterior_GEVs, rts; color=:blue, linewidth=3)
+    fig
+end
+```
+
+# Multi-Station Regional Analysis
+
+From the searching for stations, we found some stations
+
+Houston WB City (780)
+Liberty (448)
+Houston Hobby AP (770)
+Anahuac (96)
+
+I chose the top 5 stations with the most data as they are most likely to give comprehensive regional trends and data that exceeds the noise.
+
+
+## Store all posterior results
+
+
+```{julia}
+# List of all results, starting with Sugar Land
+additional_stnids = [780, 448, 96, 770]
+
+all_station_ids = [my_stnid]
+all_stations = [my_station]
+all_rainfall_data = [my_precip]
+all_posterior_idatas = [posterior_idata]
+all_posterior_GEVs = [posterior_GEVs]
+
+# Defining all the data
+for (idx, stn_id) in enumerate(additional_stnids)
+    # println("\nProcessing station $(idx): stnid = $(stn_id)")
+    
+    # Get station IDs
+    station = @chain stations begin
+        @filter(stnid == !!stn_id)
+        first
+    end
+    
+    # Get rainfall data
+    rainfall = @chain rainfall_data begin
+        @filter(stnid == !!stn_id)
+        @arrange(date)
+    end
+
+    fig = Figure(size=(1000, 400))
+    ax = Axis(fig[1, 1], xlabel="Year", ylabel="Annual Max Rainfall (inches)",
+        title="Annual Maximum Rainfall at $(station.name), TX")
+    years = rainfall.year
+    rain = ustrip.(u"inch", rainfall.rainfall)
+    lines!(ax, years, rain, color=:blue)
+    scatter!(ax, years, rain, color=:blue, markersize=8)
+    
+    display(fig)
+    
+    # Prepare observed data
+    y_obs = collect(skipmissing(ustrip.(u"inch", rainfall.rainfall)))
+    
+    # Create Bayesian model with same priors
+    model = gev_model_quantile_priors(y_obs; return_level_priors=return_level_priors)
+    
+    # Sample posterior (with caching)
+    fname = joinpath(lab_dir, "posterior_station_$(stn_id).nc")
+    overwrite = false
+    idata = load_or_sample(fname, model; overwrite=overwrite)
+    
+    # Get GEV Posterior distributions
+    posterior_gevs = vec(GeneralizedExtremeValue.(
+        idata.posterior.μ, 
+        exp.(idata.posterior.log_σ), 
+        idata.posterior.ξ
+    ))
+    
+    # Append to the lists
+    push!(all_station_ids, stn_id)
+    push!(all_stations, station)
+    push!(all_rainfall_data, rainfall)
+    push!(all_posterior_idatas, idata)
+    push!(all_posterior_GEVs, posterior_gevs)
+end
+```
+
+#### Plotting Time Series of All 5 Stations
+
+
+```{julia}
+fig_all_stations = let
+    fig = Figure(size=(1200, 600))
+    ax = Axis(fig[1, 1], 
+        xlabel="Year", 
+        ylabel="Annual Max Rainfall (inches)",
+        title="Annual Maximum Rainfall for Five Houston Stations")
+    
+    colors = [:purple, :orange, :green, :red, :cyan]
+    
+    for i in 1:5
+        years = all_rainfall_data[i].year
+        rain = ustrip.(u"inch", all_rainfall_data[i].rainfall)
+        lines!(ax, years, rain, color=colors[i], label=all_stations[i].name, linewidth=2)
+        scatter!(ax, years, rain, color=colors[i], markersize=6)
+    end
+    
+    axislegend(ax; position=:lt)
+    fig
+end
+```
+
+
+### Create Summary Table Comparing 50-Year Return Level Estimates
+
+
+```{julia}
+# Function to compute return level statistics
+function compute_return_level_stats(posterior_gevs, return_period)
+    return_levels = [quantile(gev, 1 - 1/return_period) for gev in posterior_gevs]
+    return (
+        mean = mean(return_levels),
+        median = median(return_levels),
+        ci_lower = quantile(return_levels, 0.05),
+        ci_upper = quantile(return_levels, 0.95),
+        std = std(return_levels)
+    )
+end
+
+# Making a Dataframe for the Table
+summary_data = DataFrame(
+    station_id = Int[],
+    station_name = String[],
+    mean_50yr = Float64[],
+    median_50yr = Float64[],
+    ci_lower_90 = Float64[],
+    ci_upper_90 = Float64[],
+    std_50yr = Float64[]
+)
+
+for i in 1:5
+    stats = compute_return_level_stats(all_posterior_GEVs[i], 50)
+    push!(summary_data, (
+        all_station_ids[i], all_stations[i].name,
+        stats.mean, stats.median,
+        stats.ci_lower, stats.ci_upper, stats.std
+    ))
+end
+
+println("50 Year Return Level Summary Table")
+println(summary_data)
+```
+
+
+# Nonstationarity Analysis
+
+### Prep 
+
+```{julia}
+# You have my_precip, but you need to join it with CO2 data
+my_rainfall = @chain rainfall_data begin
+    @filter(stnid == !!my_stnid)
+    @arrange(date)
+    @full_join(co2_data, "year")  # Join with CO2 data
+    @arrange(year)
+end
+
+my_rainfall_nomissing = @chain my_rainfall begin
+    @filter(!ismissing(rainfall) && !ismissing(log_CO2))
+end
+```
+
+## Regional Boundary Specification
+
+```{julia}
+nearby_stations = find_nearest_stations(my_station, stations, 100)
+
+analysis_stations = let
+	lon = my_station.longitude
+	lat = my_station.latitude
+	@chain nearby_stations begin
+		@filter(years_of_data >= 30)
+		@mutate(distance = calc_distance(!!lat, !!lon, latitude, longitude))
+		@arrange(distance)
+		first(15)  # Select 15 closest stations with sufficient data
+	end
+end
+analysis_stnids = analysis_stations.stnid
+```
+
+I defined the regional boundary by selecting the 15 closest stations with 30 or more years of data. I wanted to ensure that there was enough closeness to the station as well as enough data to ensure that noise was not dominant. Nearby stations are more likely to share similar climate drivers as well.
+
+## Conducting Mann-Kendall trest test
+
+```{julia}
+function mann_kendall_test(x::AbstractVector)
+	"""Mann-Kendall test for monotonic trend detection."""
+	n = length(x)
+
+	# Test statistic: sum of signs of all pairwise differences
+	S = sum(sign(x[j] - x[i]) for i in 1:(n-1) for j in (i+1):n)
+
+	# For n>10, under Null Hypothesis of no trend,
+	# S is Normally distributed with mean 0 and
+	# variance V = (n/18) * (n-1) * (2n+5)
+	var_S = n * (n - 1) * (2n + 5) / 18
+
+	# Standardized test statistic with continuity correction
+	Z = if S > 0
+		(S - 1) / sqrt(var_S)
+	elseif S < 0
+		(S + 1) / sqrt(var_S)
+	else
+		0.0
+	end
+
+	# Two-tailed p-value
+	p_value = 2 * (1 - cdf(Normal(0, 1), abs(Z)))
+
+	return S, p_value
+end
+```
+
+
+## Nonstationary Analysis for all 5 stations
+
+
+### Single Station Application
+```{julia}
+prcp_obs = ustrip.(u"inch", my_rainfall_nomissing.rainfall)
+mk_S, mk_p = mann_kendall_test(prcp_obs)
+```
+
+### 5-Station Application
+```{julia}
+let
+	stnids = nearby_stations.stnid
+	raw_results = map(stnids) do stnid
+		df = @chain rainfall_data begin
+			@filter(stnid == !!stnid)
+			@filter(!ismissing(rainfall))
+		end
+		prcp = ustrip.(u"inch", df.rainfall)
+		mk_S, mk_p = mann_kendall_test(prcp)
+		return mk_S, mk_p
+	end
+	nearby_stations[!, :mk_S] = getindex.(raw_results, 1)
+	nearby_stations[!, :mk_pvalue] = getindex.(raw_results, 2)
+end
+```
+
+
+## Two Nonstationary GEV models
+
+### Model 1 - Location Trend
+```{julia}
+@model function nonstationary_gev_model1(y, x)
+	# Model 1: μ(x) = α_μ + β_μ*x where x = log(CO2)
+	α_μ ~ Normal(3.0, 2.0)    # baseline location parameter
+	β_μ ~ Normal(0.0, 2.0)    # location trend parameter (inches per log(ppm))
+	log_σ ~ Normal(0.0, 1.0)  # log-scale parameter
+	ξ ~ Normal(0.0, 0.3)      # shape parameter
+
+	σ = exp(log_σ)
+
+	# Location parameter varies with CO2
+	for i in eachindex(y)
+		x_centered = x[i] - log(380)  # center around ~380 ppm
+		μ_x = α_μ + β_μ * x_centered
+		dist = GeneralizedExtremeValue(μ_x, σ, ξ)
+		y[i] ~ dist
+	end
+end
+```
+
+### Model 2 - Location + Scale Trend
+```{julia}
+@model function nonstationary_gev_model2(y, x)
+	# Model 2: μ(x) = α_μ + β_μ*x, σ(x) = α_σ + β_σ*x
+	α_μ ~ Normal(3.0, 2.0)      # baseline location parameter
+	β_μ ~ Normal(0.0, 2.0)      # location trend parameter
+	α_σ ~ LogNormal(0.0, 1.0)   # baseline scale parameter
+	β_σ ~ Normal(0.0, 0.2)      # scale trend parameter (small prior)
+	ξ ~ Normal(0.0, 0.3)        # shape parameter
+
+	for i in eachindex(y)
+		x_centered = x[i] - log(380)
+		μ_x = α_μ + β_μ * x_centered
+		σ_x = α_σ + β_σ * x_centered
+
+		# Ensure positive scale parameter
+		if σ_x > 0.1
+			dist = GeneralizedExtremeValue(μ_x, σ_x, ξ)
+			y[i] ~ dist
+		else
+			Turing.@addlogprob!(-Inf)
+		end
+	end
+end
+```
+
+I used the log of CO2 concentration as the covariate, since CO2 is a driver of global warming, which allows more moisture to be held in the air, leading to greater precipitation levels.
+I allowed the location parameter to vary with CO2 to get the shifts in central tendency and extremes with time.
+
+### Fitting Models and Making Summary Table
+```{julia}
+# Prepare data
+y_obs = ustrip.(u"inch", my_rainfall_nomissing.rainfall)
+x_obs = my_rainfall_nomissing.log_CO2  # x = log(CO2)
+
+# Fit the two models
+models = [
+	("Location trend", nonstationary_gev_model1(y_obs, x_obs)),
+	("Location + Scale trends", nonstationary_gev_model2(y_obs, x_obs)),
+]
+
+# Sample from posteriors and check diagnostics
+posterior_results = []
+for (name, model) in models
+	fname = joinpath(lab_dir, "nonstat_$(replace(name, " " => "_")).nc")
+	overwrite = false
+	idata = load_or_sample(fname, model; overwrite = overwrite, samples_per_chain = 1000)
+	push!(posterior_results, (name = name, idata = idata))
+
+	# Check diagnostics immediately after fitting
+	println("=== Diagnostics for $name ===")
+	display(ArviZ.summarize(idata))
+end
+```
+
+
+## Return level plots
+
+### Defining functions
+```{julia}
+function extract_model1_gevs(idata, x_val)
+    α_μ = vec(Array(idata.posterior[:α_μ]))
+    β_μ = vec(Array(idata.posterior[:β_μ]))
+    σ = exp.(vec(Array(idata.posterior[:log_σ])))
+    ξ = vec(Array(idata.posterior[:ξ]))
+    
+    x_centered = x_val - log(380)
+    μ_vals = α_μ .+ β_μ .* x_centered
+    
+    return [GeneralizedExtremeValue(μ, s, sh) for (μ, s, sh) in zip(μ_vals, σ, ξ)]
+end
+
+function extract_model2_gevs(idata, x_val)
+    α_μ = vec(Array(idata.posterior[:α_μ]))
+    β_μ = vec(Array(idata.posterior[:β_μ]))
+    α_σ = vec(Array(idata.posterior[:α_σ]))
+    β_σ = vec(Array(idata.posterior[:β_σ]))
+    ξ = vec(Array(idata.posterior[:ξ]))
+    
+    x_centered = x_val - log(380)
+    μ_vals = α_μ .+ β_μ .* x_centered
+    σ_vals = α_σ .+ β_σ .* x_centered
+    
+    return [GeneralizedExtremeValue(μ, s, sh) for (μ, s, sh) in zip(μ_vals, σ_vals, ξ)]
+end
+```
+
+
+### Extracting GEV through time
+```{julia}
+# Extract data for each model
+model1_name, model1_idata = posterior_results[1].name, posterior_results[1].idata
+model2_name, model2_idata = posterior_results[2].name, posterior_results[2].idata
+
+# Approximate CO2 levels (x = log(CO2))
+x_1950 = co2_data.log_CO2[co2_data.year.==1950][1]  # ~310 ppm in 1950
+x_2025 = co2_data.log_CO2[co2_data.year.==2024][1]  # ~425 ppm projected for 2025
+
+# Extract GEV distributions for both time periods
+gevs_1950 = [
+	extract_model1_gevs(model1_idata, x_1950),
+	extract_model2_gevs(model2_idata, x_1950),
+]
+
+gevs_2025 = [
+	extract_model1_gevs(model1_idata, x_2025),
+	extract_model2_gevs(model2_idata, x_2025),
+]
+
+```
+
+
+
+### Return Level Comparison Plots
+```{julia}
+fig_comprehensive = let
+	fig = Figure(size = (1000, 700))
+
+	rts = logrange(1.1, 250, 100)
+	xticks = [2, 5, 10, 25, 50, 100, 250]
+
+	# Top row: 1950 vs 2025 comparison for each model
+	ax1 = Axis(fig[1, 1], xlabel = "Return Period (years)", ylabel = "Return Level (inches)",
+		title = "Location Trend Model", xscale = log10, xticks = xticks)
+	ax2 = Axis(fig[1, 2], xlabel = "Return Period (years)", ylabel = "Return Level (inches)",
+		title = "Location + Scale Trends Model", xscale = log10, xticks = xticks)
+
+	top_axes = [ax1, ax2]
+
+	for (i, (ax, gevs_50, gevs_25)) in enumerate(zip(top_axes, gevs_1950, gevs_2025))
+		posterior_bands!(ax, gevs_50, rts; ci = 0.90, color = (:blue, 0.3))
+		posterior_mean_curve!(ax, gevs_50, rts; color = :blue, linewidth = 2, label = "1950")
+		posterior_bands!(ax, gevs_25, rts; ci = 0.90, color = (:red, 0.3))
+		posterior_mean_curve!(ax, gevs_25, rts; color = :red, linewidth = 2, label = "2025")
+		if i == 1
+			axislegend(ax, position = :rb)
+		end
+	end
+
+	# Bottom: Direct model comparison for 2025
+	ax3 = Axis(fig[2, 1:2], xlabel = "Return Period (years)", ylabel = "Return Level (inches)",
+		title = "Model Comparison for 2025", xscale = log10, xticks = xticks)
+
+	colors = [:blue, :red]
+	labels = ["Location Trend", "Location + Scale"]
+
+	for (i, (gevs, color, label)) in enumerate(zip(gevs_2025, colors, labels))
+		posterior_bands!(ax3, gevs, rts; ci = 0.68, color = (color, 0.3))
+		posterior_mean_curve!(ax3, gevs, rts; color = color, linewidth = 2, label = label)
+	end
+
+	axislegend(ax3, position = :lt)
+	linkyaxes!(top_axes...)
+
+	fig
+end
+```
+
+
+# Regional Parameter Estimation
+
+### Prep (y_matric and x_vector)
+```{julia}
+y_matrix, x_vector = let
+    rainfall_wide = @chain rainfall_data begin
+        @filter(in(stnid, !!analysis_stnids))
+        @mutate(rainfall_inch = ustrip(u"inch", rainfall))
+        @select(year, stnid, rainfall_inch)
+        @pivot_wider(names_from = stnid, values_from = rainfall_inch)
+        @arrange(year)
+    end
+    
+    years = rainfall_wide.year
+    y_mat = Matrix(rainfall_wide[:, 2:end])
+    
+    x_vec = @chain co2_data begin
+        @filter(in(year, !!years))
+        @arrange(year)
+        @select(log_CO2)
+    end
+    
+    y_mat, x_vec.log_CO2
+end
+```
+
+
+## Regional Model Specification
+
+```{julia}
+@model function regional_nonstationary_gev(y_matrix, x_vector)
+
+	n_years, n_stations = size(y_matrix)
+
+	# Regional parameters (shared across all stations)
+	β_region ~ Normal(0.0, 2.0)          # Regional trend (inches per log(ppm))
+	ξ_region ~ Normal(0.0, 0.2)          # Regional shape parameter
+
+	# Station-specific parameters (independent for each station)
+	α_μ_stations ~ MvNormal(fill(3.0, n_stations), I * 2.0)  # Baseline location for each station
+	log_σ_stations ~ MvNormal(zeros(n_stations), I * 0.5)    # Scale parameter for each station
+
+	σ_stations = exp.(log_σ_stations)
+
+	# Data likelihood - loop over matrix, skip missing values
+	for i in 1:n_years
+		x_centered = x_vector[i] - log(380)  # Center x around ~380 ppm CO2
+		for j in 1:n_stations
+			if !ismissing(y_matrix[i, j])
+				μ_ij = α_μ_stations[j] + β_region * x_centered
+				dist = GeneralizedExtremeValue(μ_ij, σ_stations[j], ξ_region)
+				y_matrix[i, j] ~ dist
+			end
+		end
+	end
+end
+```
+
+I specified a model where the trend (β) and shape (ξ) are shared across the region, but location baseline (α_μ) and scale (log_σ) are specific to each station. This is based on my reasoning that climate change will affect the precipitation behaviour generally across all stations, but each station had its own local variability to begin with, meaning that there will be differences in the magnitude and baseline of those changes.
+
+
+
+## Regional Model Implementation
+
+```{julia}
+regional_idata = let
+	regional_fname = joinpath(lab_dir, "regional_nonstat.nc")
+	regional_model = regional_nonstationary_gev(y_matrix, x_vector)
+	overwrite = false
+	idata = load_or_sample(regional_fname, regional_model; overwrite = overwrite, samples_per_chain = 1500)
+
+	# Check diagnostics immediately after fitting
+	println("Regional Model Diagnostics")
+	display(ArviZ.summarize(idata))
+
+	idata
+end
+```
+
+
+
+## Posterior Uncertainty Comparison
+
+### Get the parameters to compare them
+```{julia}
+# Extract regional model results for our primary station
+my_station_idx = findfirst(x -> x == my_stnid, analysis_stnids)
+regional_my_station = let
+	# Extract regional parameters (shared)
+	β_samples = vec(Array(regional_idata.posterior[:β_region]))
+	ξ_samples = vec(Array(regional_idata.posterior[:ξ_region]))
+
+	# Extract station-specific parameters for our station
+	α_μ_samples = vec(Array(regional_idata.posterior[:α_μ_stations])[:, :, my_station_idx])
+	σ_samples = exp.(vec(Array(regional_idata.posterior[:log_σ_stations])[:, :, my_station_idx]))
+
+	(α_μ = α_μ_samples, β_μ = β_samples, σ = σ_samples, ξ = ξ_samples)
+end
+
+# Extract single-station model results (Model 1: Location trend only)
+single_station = let
+	model1_idata = posterior_results[1].idata
+	α_μ_samples = vec(Array(model1_idata.posterior[:α_μ]))
+	β_μ_samples = vec(Array(model1_idata.posterior[:β_μ]))
+	σ_samples = exp.(vec(Array(model1_idata.posterior[:log_σ])))
+	ξ_samples = vec(Array(model1_idata.posterior[:ξ]))
+
+	(α_μ = α_μ_samples, β_μ = β_μ_samples, σ = σ_samples, ξ = ξ_samples)
+end
+```
+
+### Extracting Single and Regional GEVs
+```{julia}
+
+rts = logrange(1.1, 250, 100)
+xticks = [2, 5, 10, 25, 50, 100, 250]
+
+gevs_single = extract_model1_gevs(posterior_results[1].idata, x_2025)
+
+# Create regional GEVs for comparison
+gevs_regional = let
+    x_centered = x_2025 - log(380)
+    [GeneralizedExtremeValue(
+        α + β * x_centered, 
+        σ, 
+        ξ
+    ) for (α, β, σ, ξ) in zip(
+        regional_my_station.α_μ,
+        regional_my_station.β_μ,
+        regional_my_station.σ,
+        regional_my_station.ξ
+    )]
+end
+```
+
+### Compare the Return Level Curves
+```{julia}
+return_level_fig = let
+	fig = Figure(size = (800, 500))
+
+	ax = Axis(fig[1, 1], xlabel = "Return Period (years)", ylabel = "Return Level (inches)",
+		title = "2025 Return Level Comparison: Single-Station vs Regional",
+		xscale = log10, xticks = xticks)
+
+	# Plot uncertainty bands and mean curves
+	posterior_bands!(ax, gevs_single, rts; ci = 0.90, color = (:blue, 0.3))
+	posterior_mean_curve!(ax, gevs_single, rts; color = :blue, linewidth = 3, label = "Single-Station")
+
+	posterior_bands!(ax, gevs_regional, rts; ci = 0.90, color = (:red, 0.3))
+	posterior_mean_curve!(ax, gevs_regional, rts; color = :red, linewidth = 3, label = "Regional")
+
+	axislegend(ax, position = :rb)
+
+	fig
+end
+```
+
+
+### 
+```{julia}
+parameter_uncertainty_fig = let
+	fig = Figure(size = (800, 400))
+
+	ax = Axis(fig[1, 1], xlabel = "Parameter", ylabel = "Posterior Standard Deviation",
+		title = "Parameter Uncertainty: Single-Station vs Regional")
+
+	params = [L"$\alpha_\mu$", L"$\beta_\mu$", L"$\sigma$", L"$\xi$"]
+	single_stds = [
+		std(single_station.α_μ),
+		std(single_station.β_μ),
+		std(single_station.σ),
+		std(single_station.ξ),
+	]
+	regional_stds = [
+		std(regional_my_station.α_μ),
+		std(regional_my_station.β_μ),
+		std(regional_my_station.σ),
+		std(regional_my_station.ξ),
+	]
+
+	x_pos = 1:length(params)
+	barplot!(ax, x_pos .- 0.2, single_stds, width = 0.35, color = :blue, alpha = 0.7, label = "Single-Station")
+	barplot!(ax, x_pos .+ 0.2, regional_stds, width = 0.35, color = :red, alpha = 0.7, label = "Regional")
+
+	ax.xticks = (x_pos, params)
+	axislegend(ax, position = :rt)
+
+	fig
+end
+```
+
+
+### Comparing posterior uncertainty in 50-year return levels
+```{julia}
+return_level_dist_fig = let
+	fig = Figure(size = (800, 400))
+
+	ax = Axis(fig[1, 1], xlabel = "100-year Return Level (inches)", ylabel = "Density",
+		title = "50-year Return Level Uncertainty")
+
+	# Calculate 100-year return levels (can modify to 50-year by changing 0.99 to 0.98)
+	rl100_single = [quantile(gev, 0.99) for gev in gevs_single]
+	rl100_regional = [quantile(gev, 0.99) for gev in gevs_regional]
+
+	hist!(ax, rl100_single, bins = 30, color = (:blue, 0.5), label = "Single-Station", normalization = :pdf)
+	hist!(ax, rl100_regional, bins = 30, color = (:red, 0.5), label = "Regional", normalization = :pdf)
+
+	axislegend(ax, position = :rt)
+
+	fig
+end
+```
